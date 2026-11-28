@@ -22,7 +22,6 @@ import (
 	"zeusvpn/internal/netx"
 	"zeusvpn/internal/usage"
 
-	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
 )
 
@@ -200,41 +199,68 @@ type tlsConn struct {
 	alpn string
 }
 
-// handshake establishes the tunnel's TLS as a Chrome-fingerprinted client
-// (uTLS): on filtered networks the middleboxes do not just read the plain
-// SNI — they reassemble fragmented ClientHellos and recognize Go's TLS
-// fingerprint itself, then answer with a forged certificate. A real
-// browser's ClientHello passes where Go's own does not.
+// handshake tries the current Firefox hello, then Go's verified TLS on a
+// fresh socket. Each hello has its own budget so a silent drop cannot consume
+// all the time available for the other one.
 func (u *Upstream) handshake(ctx context.Context, ep endpoint, dial func(context.Context, string, string) (net.Conn, error), addr string) (*tlsConn, error) {
-	dctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	start := time.Now()
-	raw, err := dial(dctx, "tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	cfg := &utls.Config{ServerName: ep.host, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12}
-	tc := utls.UClient(raw, cfg, utls.HelloChrome_Auto)
-	if err := tc.HandshakeContext(dctx); err != nil {
-		raw.Close()
-		// Record the TLS stage: a forged certificate (CERT_INVALID) is the
-		// middlebox fingerprint on filtered networks.
-		code, detail := netdiag.Classify(err)
-		stage := netdiag.TLS
-		if code == netdiag.CertInvalid {
-			stage = netdiag.Cert
-			if issuer := netx.CertIssuer(err); issuer != "" {
-				detail += " issuer=" + issuer
-			}
-		}
-		netdiag.Report(ep.host, stage, code, detail, time.Since(start))
-		return nil, err
-	}
-	netdiag.Report(ep.host, netdiag.TLS, netdiag.OK, "", time.Since(start))
-	return &tlsConn{conn: tc, alpn: tc.ConnectionState().NegotiatedProtocol}, nil
+	return u.handshakeProtocol(ctx, ep, dial, addr, "h2")
 }
 
-func (u *Upstream) newConn(ctx context.Context, ep endpoint) (*http2.ClientConn, error) {
+func (u *Upstream) handshakeProtocol(ctx context.Context, ep endpoint, dial func(context.Context, string, string) (net.Conn, error), addr, protocol string) (*tlsConn, error) {
+	started := time.Now()
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		budget := 4 * time.Second
+		if u.relay != nil {
+			budget = 12 * time.Second
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, budget)
+		raw, err := dial(attemptCtx, "tcp", addr)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		var result *tlsConn
+		if attempt == 0 {
+			protocols := []string{protocol}
+			if protocol == "h2" {
+				protocols = append(protocols, "http/1.1")
+			}
+			conn, shakeErr := netx.FirefoxTLS(attemptCtx, raw, ep.host, protocols...)
+			err = shakeErr
+			if err == nil {
+				result = &tlsConn{conn, conn.ConnectionState().NegotiatedProtocol}
+			}
+		} else {
+			conn := tls.Client(raw, &tls.Config{ServerName: ep.host, MinVersion: tls.VersionTLS12,
+				NextProtos: []string{protocol}})
+			err = conn.HandshakeContext(attemptCtx)
+			if err == nil {
+				result = &tlsConn{conn, conn.ConnectionState().NegotiatedProtocol}
+			}
+		}
+		cancel()
+		if err == nil {
+			netdiag.Report(ep.host, netdiag.TLS, netdiag.OK, "", time.Since(started))
+			return result, nil
+		}
+		raw.Close()
+		lastErr = err
+		if u.relay == nil && netx.IsUnknownAuthority(err) {
+			netx.MarkBlocked(ep.host)
+		}
+	}
+	code, detail := netdiag.Classify(lastErr)
+	netdiag.Report(ep.host, netdiag.TLS, code, detail, time.Since(started))
+	return nil, lastErr
+}
+
+// connectTLS races addresses with a small stagger. An unreachable IPv4 or
+// IPv6 address must not hold up another address that can carry traffic.
+func (u *Upstream) connectTLS(ctx context.Context, ep endpoint, protocol string) (*tlsConn, error) {
 	dial := netx.DialContext
 	var hosts []string
 	if u.relay != nil {
@@ -245,53 +271,71 @@ func (u *Upstream) newConn(ctx context.Context, ep endpoint) (*http2.ClientConn,
 			hosts = append(hosts, ip.String())
 		}
 	}
-	// The first error is reported: the addresses are sorted IPv4-first, and
-	// a trailing IPv6 attempt ("an invalid argument was supplied" on hosts
-	// without usable IPv6) must not mask the real cause.
-	var lastErr error
-	for _, host := range hosts {
-		addr := net.JoinHostPort(host, strconv.Itoa(ep.port))
-		wasBlocked := netx.HostBlocked(ep.host)
-		tc, err := u.handshake(ctx, ep, dial, addr)
-		if u.relay == nil && err != nil && netx.IsUnknownAuthority(err) {
-			// The network answered with a certificate signed by an unknown
-			// authority — an SNI middlebox, not the real server. Hide the
-			// server name on the next attempt, exactly like a cut-off
-			// handshake. Failures against a KNOWN authority (expired,
-			// hostname) are trust problems fragmentation cannot fix, so
-			// they are not marked.
-			netx.MarkBlocked(ep.host)
-		}
-		if u.relay == nil && err != nil && !wasBlocked && netx.HostBlocked(ep.host) && ctx.Err() == nil {
-			// The network cut off a plain handshake (or forged its
-			// certificate); retry with the server name fragmented.
-			tc, err = u.handshake(ctx, ep, dial, addr)
-		}
-		if err != nil {
-			if lastErr == nil {
-				lastErr = err
-			}
-			continue
-		}
-		if tc.alpn != "h2" {
-			tc.conn.Close()
-			lastErr = fmt.Errorf("%s did not negotiate HTTP/2 (got %q)", ep.host, tc.alpn)
-			continue
-		}
-		cc, err := u.transport.NewClientConn(tc.conn)
-		if err != nil {
-			tc.conn.Close()
-			if lastErr == nil {
-				lastErr = err
-			}
-			continue
-		}
-		return cc, nil
+	if len(hosts) == 0 {
+		return nil, errors.New("no addresses for " + ep.host)
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no addresses")
+	budget := 9 * time.Second
+	if u.relay != nil {
+		budget = 20 * time.Second
 	}
-	return nil, fmt.Errorf("could not connect to VPN server %s: %w", ep.host, lastErr)
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	type result struct {
+		conn *tlsConn
+		err  error
+	}
+	results := make(chan result, len(hosts))
+	for i, host := range hosts {
+		go func(i int, host string) {
+			timer := time.NewTimer(time.Duration(i) * 250 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				results <- result{err: ctx.Err()}
+				return
+			case <-timer.C:
+			}
+			conn, err := u.handshakeProtocol(ctx, ep, dial, net.JoinHostPort(host, strconv.Itoa(ep.port)), protocol)
+			if err == nil && conn.alpn != protocol && !(protocol == "http/1.1" && conn.alpn == "") {
+				conn.conn.Close()
+				conn = nil
+				err = fmt.Errorf("%s did not negotiate %s", ep.host, protocol)
+			}
+			results <- result{conn, err}
+		}(i, host)
+	}
+	var firstErr error
+	for remaining := len(hosts); remaining > 0; remaining-- {
+		res := <-results
+		if res.err == nil {
+			cancel()
+			go func(n int) {
+				for ; n > 0; n-- {
+					late := <-results
+					if late.conn != nil {
+						late.conn.conn.Close()
+					}
+				}
+			}(remaining - 1)
+			return res.conn, nil
+		}
+		if firstErr == nil {
+			firstErr = res.err
+		}
+	}
+	return nil, fmt.Errorf("could not connect to VPN server %s: %w", ep.host, firstErr)
+}
+
+func (u *Upstream) newConn(ctx context.Context, ep endpoint) (*http2.ClientConn, error) {
+	tc, err := u.connectTLS(ctx, ep, "h2")
+	if err != nil {
+		return nil, err
+	}
+	cc, err := u.transport.NewClientConn(tc.conn)
+	if err != nil {
+		tc.conn.Close()
+	}
+	return cc, err
 }
 
 // session returns a client conn with a reserved stream slot.
@@ -356,7 +400,7 @@ func (u *Upstream) Dial(ctx context.Context, target string) (net.Conn, error) {
 			Method:        "CONNECT",
 			URL:           &url.URL{Host: target},
 			Host:          target,
-			Header:        http.Header{"Proxy-Authorization": {"Bearer " + token}},
+			Header:        http.Header{"Proxy-Authorization": {"Bearer " + token}, "User-Agent": {netx.FirefoxUserAgent}},
 			Body:          pr,
 			ContentLength: -1,
 		}

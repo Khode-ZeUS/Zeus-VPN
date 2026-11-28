@@ -368,6 +368,7 @@ func (e *Engine) Latency() map[string]int {
 	e.mu.Lock()
 	relay, relayErr := e.relay, e.relayErr
 	e.mu.Unlock()
+	configuredRelay := relay
 	relay = relay.TunnelRelay()
 	type job struct {
 		key string
@@ -396,6 +397,9 @@ func (e *Engine) Latency() map[string]int {
 				ms = probeRelayLatency(j.ep, relay)
 			case relayErr == nil:
 				ms = probeLatency(j.ep)
+				if ms < 0 && configuredRelay != nil {
+					ms = probeRelayLatency(j.ep, configuredRelay)
+				}
 			}
 			if ms > 0 {
 				mozilla.MarkEndpointOK(j.ep.Addr(), int64(ms))
@@ -426,8 +430,8 @@ func probeRelayLatency(ep mozilla.Endpoint, relay *netx.Relay) int {
 		return -1
 	}
 	defer raw.Close()
-	tc := tls.Client(raw, &tls.Config{ServerName: ep.Host, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
-	if err := tc.HandshakeContext(ctx); err != nil {
+	_, err = netx.FirefoxTLS(ctx, raw, ep.Host, "h2", "http/1.1")
+	if err != nil {
 		return -1
 	}
 	return max(1, int(time.Since(start).Milliseconds()))
@@ -507,8 +511,8 @@ func probeHandshake(ctx context.Context, host, ipStr, portStr string) (int, net.
 		if err != nil {
 			return nil, err
 		}
-		tc := tls.Client(conn, &tls.Config{ServerName: host, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
-		if err := tc.HandshakeContext(ctx); err != nil {
+		tc, err := netx.FirefoxTLS(ctx, conn, host, "h2", "http/1.1")
+		if err != nil {
 			conn.Close()
 			return nil, err
 		}
@@ -675,10 +679,14 @@ func (e *Engine) connect(ctx context.Context, st store.Settings) error {
 		e.Log("info", "Mozilla API via Worker; VPN traffic via direct upstream")
 	}
 	attempt := func(cand mozilla.Endpoint) bool {
-		if tried >= 5 || seen[cand.Addr()] || ctx.Err() != nil {
+		routeKey := cand.Addr()
+		if tunnelRelay != nil {
+			routeKey += "/relay"
+		}
+		if tried >= 5 || seen[routeKey] || ctx.Err() != nil {
 			return false
 		}
-		seen[cand.Addr()] = true
+		seen[routeKey] = true
 		tried++
 		e.Log("info", fmt.Sprintf("trying upstream proxy %s (%s)", cand.Addr(), cand.CountryCode))
 		candidate, err := tunnel.NewRelayedUpstream(ctx, cand.Host, cand.Port, pass.Token, e.onRejected, tunnelRelay)
@@ -711,6 +719,19 @@ func (e *Engine) connect(ctx context.Context, st store.Settings) error {
 	for _, cand := range cands {
 		if ctx.Err() != nil || tried >= 3 || attempt(cand) {
 			break
+		}
+	}
+	if up == nil && relay != nil && tunnelRelay == nil && ctx.Err() == nil {
+		// The existing Worker supports these destinations. Keep the selected
+		// exit and carry its encrypted TLS through the user's own Worker if
+		// the local network drops the direct VPN-server connection.
+		e.Log("info", "direct VPN path failed; retrying through the configured Worker")
+		tunnelRelay = relay
+		tried = 0
+		for _, cand := range cands {
+			if ctx.Err() != nil || tried >= 3 || attempt(cand) {
+				break
+			}
 		}
 	}
 	if up == nil {

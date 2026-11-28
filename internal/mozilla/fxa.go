@@ -25,6 +25,7 @@ import (
 
 const (
 	fxaAuthServer        = "https://api.accounts.firefox.com/v1"
+	fxaOAuthTokenURL     = "https://oauth.accounts.firefox.com/v1/token"
 	fxaProfileURL        = "https://profile.accounts.firefox.com/v1/profile"
 	firefoxClientID      = "5882386c6d801776"
 	oauthScope           = "profile https://identity.mozilla.com/apps/vpn"
@@ -37,7 +38,7 @@ const (
 	// is refused, the browser-grade one passes. The version is refreshed
 	// from Mozilla's product details (RefreshFirefoxVersion) so it never
 	// falls far behind.
-	firefoxDefaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0"
+	firefoxDefaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0"
 
 	ErrnoAccountUnknown    = 102
 	ErrnoIncorrectPassword = 103
@@ -52,7 +53,17 @@ type FxaError struct {
 	Message string
 	Errno   int
 	Status  int
+	Email   string
+	Cause   error
 }
+
+// InvalidSession excludes edge blocks, rate limits and regional refusals.
+func (e *FxaError) InvalidSession() bool {
+	return e.Status == http.StatusUnauthorized || e.Errno == 110 ||
+		(e.Status == http.StatusBadRequest && strings.Contains(strings.ToLower(e.Message), "invalid refresh token"))
+}
+
+func (e *FxaError) Unwrap() error { return e.Cause }
 
 func (e *FxaError) Error() string {
 	switch e.Errno {
@@ -69,6 +80,7 @@ func (e *FxaError) Error() string {
 }
 
 type LoginResponse struct {
+	Email              string
 	UID                string
 	SessionToken       string
 	Verified           bool
@@ -180,8 +192,13 @@ func fxaDo(method, path, sessionToken string, payload any) (map[string]any, erro
 }
 
 func fxaDoContext(ctx context.Context, method, path, sessionToken string, payload any) (map[string]any, error) {
+	return fxaDoURLContext(ctx, method, fxaAuthServer+path, sessionToken, payload)
+}
+
+func fxaDoURLContext(ctx context.Context, method, target, sessionToken string, payload any) (map[string]any, error) {
 	c := firefoxAccountsClient(ctx)
-	u := mustURL(fxaAuthServer + path)
+	u := mustURL(target)
+	path := strings.TrimPrefix(u.Path, "/v1")
 	var body []byte
 	if payload != nil {
 		body, _ = json.Marshal(payload)
@@ -193,9 +210,12 @@ func fxaDoContext(ctx context.Context, method, path, sessionToken string, payloa
 	for attempt := 0; attempt < maxChallengeAttempts; attempt++ {
 		req, _ := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", firefoxUserAgent())
+		req.Header.Set("User-Agent", signInUserAgent(ctx))
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Accept-Encoding", "identity")
+		if strings.Contains(path, "oauth") || u.Hostname() == "oauth.accounts.firefox.com" {
+			applyOAuthHeaders(req.Header)
+		}
 		if sessionToken != "" {
 			header, err := hawkHeader(method, u, sessionToken, body)
 			if err != nil {
@@ -259,7 +279,7 @@ func fxaDoContext(ctx context.Context, method, path, sessionToken string, payloa
 				// the network path itself is refused; solving cannot help.
 				break
 			}
-			return nil, fmt.Errorf("Mozilla anti-bot check failed: %w", err)
+			return nil, &FxaError{Status: http.StatusNotAcceptable, Message: "Mozilla anti-bot check failed: " + err.Error(), Cause: err}
 		}
 	}
 	if resp == nil {
@@ -273,6 +293,7 @@ func fxaDoContext(ctx context.Context, method, path, sessionToken string, payloa
 	}
 	if resp.StatusCode >= 400 {
 		var e struct {
+			Email   string `json:"email"`
 			Errno   int    `json:"errno"`
 			Message string `json:"message"`
 		}
@@ -281,7 +302,7 @@ func fxaDoContext(ctx context.Context, method, path, sessionToken string, payloa
 		if msg == "" {
 			msg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, errorSnippet(respBody))
 		}
-		return nil, &FxaError{Message: msg, Errno: e.Errno, Status: resp.StatusCode}
+		return nil, &FxaError{Message: msg, Errno: e.Errno, Status: resp.StatusCode, Email: e.Email}
 	}
 	out := map[string]any{}
 	if len(respBody) > 0 {
@@ -301,9 +322,25 @@ func Login(email, password, unblockCode string) (*LoginResponse, error) {
 }
 
 func LoginContext(ctx context.Context, email, password, unblockCode string) (*LoginResponse, error) {
+	response, err := loginWithEmail(ctx, email, "", password, unblockCode)
+	var fe *FxaError
+	if errors.As(err, &fe) && fe.Errno == 120 && fe.Email != email && strings.EqualFold(fe.Email, email) {
+		canonical := fe.Email
+		response, err = loginWithEmail(ctx, canonical, email, password, unblockCode)
+		if errors.As(err, &fe) {
+			fe.Email = canonical
+		}
+	}
+	return response, err
+}
+
+func loginWithEmail(ctx context.Context, email, originalEmail, password, unblockCode string) (*LoginResponse, error) {
 	body := map[string]any{
 		"email": email, "authPW": deriveAuthPW(email, password),
 		"verificationMethod": "email-otp", "sendSigninVerificationEmail": true,
+	}
+	if originalEmail != "" {
+		body["originalLoginEmail"] = originalEmail
 	}
 	if unblockCode != "" {
 		body["unblockCode"] = unblockCode
@@ -323,6 +360,7 @@ func LoginContext(ctx context.Context, email, password, unblockCode string) (*Lo
 		return nil, errors.New("Firefox Accounts did not return a valid sign-in session")
 	}
 	return &LoginResponse{
+		Email:              email,
 		UID:                asString(data, "uid"),
 		SessionToken:       session,
 		Verified:           verified,
@@ -420,8 +458,9 @@ func oauthAuthorizationViaSession(ctx context.Context, sessionToken string) (str
 	for attempt := 0; attempt < maxChallengeAttempts; attempt++ {
 		req, _ := http.NewRequestWithContext(ctx, "POST", u.String(), bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", firefoxUserAgent())
+		req.Header.Set("User-Agent", signInUserAgent(ctx))
 		req.Header.Set("Accept", "application/json")
+		applyOAuthHeaders(req.Header)
 		h, herr := hawkHeader("POST", u, sessionToken, body)
 		if herr != nil {
 			return "", "", herr
@@ -480,7 +519,7 @@ func oauthTokenViaCode(ctx context.Context, sessionToken string) (*TokenResponse
 	if err != nil {
 		return nil, err
 	}
-	data, err := fxaDoContext(ctx, "POST", "/oauth/token", "", map[string]any{
+	data, err := fxaDoURLContext(ctx, "POST", fxaOAuthTokenURL, "", map[string]any{
 		"client_id": firefoxClientID, "grant_type": "authorization_code",
 		"code": code, "code_verifier": verifier,
 	})
@@ -529,9 +568,12 @@ func CompleteWebLogin(sessionToken string) (*TokenResponse, error) {
 }
 
 func RefreshToken(refresh string) (*TokenResponse, error) {
-	data, err := fxaDo("POST", "/oauth/token", "", map[string]any{
-		"client_id": firefoxClientID, "grant_type": "refresh_token", "refresh_token": refresh, "scope": oauthScope,
-	})
+	payload := map[string]any{"client_id": firefoxClientID, "grant_type": "refresh_token", "refresh_token": refresh, "scope": oauthScope}
+	data, err := fxaDo("POST", "/oauth/token", "", payload)
+	var fe *FxaError
+	if errors.As(err, &fe) && fe.Status == http.StatusNotAcceptable {
+		data, err = fxaDoURLContext(context.Background(), "POST", fxaOAuthTokenURL, "", payload)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -577,4 +619,18 @@ func FetchProfile(accessToken string) (*Profile, error) {
 	}
 	var p Profile
 	return &p, json.Unmarshal(body, &p)
+}
+
+// Firefox's OAuth endpoint expects its native request header profile.
+func applyOAuthHeaders(h http.Header) {
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Accept", "application/json;q=0.9,*/*;q=0.2")
+	h.Set("Accept-Encoding", "identity")
+	h.Set("Accept-Language", "en-US, en")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Pragma", "no-cache")
+	h.Set("Sec-Fetch-Dest", "empty")
+	h.Set("Sec-Fetch-Mode", "no-cors")
+	h.Set("Sec-Fetch-Site", "none")
+	h.Set("Priority", "u=4")
 }

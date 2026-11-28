@@ -12,8 +12,8 @@ android {
         minSdk = 24
         targetSdk = 35
         // Keep updates installable over the earlier draft APK.
-        versionCode = 12002
-        versionName = "1.2.0.0"
+        versionCode = 12003
+        versionName = "1.2.0.1"
     }
 
     // A release keystore can be supplied through the environment (CI

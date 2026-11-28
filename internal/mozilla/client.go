@@ -70,7 +70,7 @@ func Client() *http.Client {
 
 // tunnelTransport reaches Mozilla's endpoints through the VPN itself; set
 // while connected.
-var tunnelTransport atomic.Pointer[http.Transport]
+var tunnelTransport atomic.Pointer[relayHTTPTransport]
 
 type relayHTTPTransport struct {
 	*http.Transport
@@ -99,18 +99,18 @@ func SetRelay(dial func(context.Context, string, string) (net.Conn, error)) {
 // direct path fails (Mozilla's API hosts are intermittently filtered). Pass
 // nil to stop.
 func SetTunnel(dial func(ctx context.Context, addr string) (net.Conn, error)) {
-	var t *http.Transport
+	var t *relayHTTPTransport
 	if dial != nil {
-		t = &http.Transport{
-			Proxy:               nil,
-			DialContext:         func(ctx context.Context, _, addr string) (net.Conn, error) { return dial(ctx, addr) },
-			ForceAttemptHTTP2:   true,
-			TLSHandshakeTimeout: 15 * time.Second,
-			IdleConnTimeout:     60 * time.Second,
+		connect := func(ctx context.Context, _ string, addr string) (net.Conn, error) { return dial(ctx, addr) }
+		t = &relayHTTPTransport{
+			Transport: &http.Transport{Proxy: nil, DialContext: connect, ForceAttemptHTTP2: true,
+				TLSHandshakeTimeout: 15 * time.Second, IdleConnTimeout: 60 * time.Second},
+			firefox: newFirefoxTransport(connect),
 		}
 	}
 	if old := tunnelTransport.Swap(t); old != nil {
 		old.CloseIdleConnections()
+		old.firefox.closeIdle()
 	}
 }
 
@@ -287,6 +287,7 @@ func ResetConnections() {
 	Client()
 	transport.CloseIdleConnections()
 	directFirefox.closeIdle()
+	firefoxSignInDirect.CloseIdleConnections()
 	if relay := relayTransport.Load(); relay != nil {
 		relay.CloseIdleConnections()
 		relay.firefox.closeIdle()
@@ -294,11 +295,14 @@ func ResetConnections() {
 }
 
 func applyHeaders(h http.Header) {
+	if h.Get("Accept-Encoding") == "" {
+		h.Set("Accept-Encoding", "identity")
+	}
 	if h.Get("User-Agent") == "" {
-		h.Set("User-Agent", UserAgent)
+		h.Set("User-Agent", firefoxUserAgent())
 	}
 	if h.Get("Accept") == "" {
-		h.Set("Accept", "application/json")
+		h.Set("Accept", "*/*")
 	}
 }
 

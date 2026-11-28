@@ -35,7 +35,6 @@ var (
 	challengeSlot           = make(chan struct{}, 1)
 	challengePrefixRe       = regexp.MustCompile(`/_fs-ch-[A-Za-z0-9]+`)
 	initStartRe             = regexp.MustCompile(`\binit\s*\(`)
-	initCallRe              = regexp.MustCompile(`init\((\[[^\]]*\]),\s*"([^"]+)",\s*"([^"]+)"`)
 	errNoChallenge          = errors.New("host did not serve a Fastly challenge page")
 	ErrInteractiveChallenge = errors.New("Mozilla requires verification in the sign-in window")
 	ErrVerificationRejected = errors.New("Mozilla verification returned HTTP 400")
@@ -71,16 +70,12 @@ func baseOrigin(prefixURL string) string {
 // between the arguments — both carry JSON after the opening bracket, so the
 // arguments are decoded as JSON instead of being regexed.
 func parseChallengeInit(script, prefix string) ([]map[string]any, string, error) {
-	// Legacy one-liner first: init([{…}], "token", "/_fs-ch-…").
-	if m := initCallRe.FindStringSubmatch(script); m != nil {
-		var legacy []map[string]any
-		if err := json.Unmarshal([]byte(m[1]), &legacy); err == nil && len(legacy) > 0 {
-			return legacy, m[2], nil
-		}
+	expected := challengePrefixRe.FindString(prefix)
+	if expected == "" {
+		return nil, "", errors.New("invalid challenge asset prefix")
 	}
-	// Current shape: walk every init( occurrence and decode
-	// ([challenges], "token", "prefix") as JSON straight off the script,
-	// keeping the last call whose prefix matches the page's asset prefix.
+	// Ignore init calls belonging to another asset, empty placeholders and
+	// earlier bait calls. The last complete call for this page owns the token.
 	starts := initStartRe.FindAllStringIndex(script, -1)
 	for i := len(starts) - 1; i >= 0; i-- {
 		rest := script[starts[i][1]:]
@@ -89,11 +84,24 @@ func parseChallengeInit(script, prefix string) ([]map[string]any, string, error)
 		if !decodeArgs(&rest, &challenges, &token, &callPrefix) {
 			continue
 		}
-		if len(challenges) == 0 || token == "" || strings.Contains(callPrefix, "/_fs-ch-") {
-			return challenges, token, nil
+		if len(challenges) == 0 || token == "" || challengePrefixRe.FindString(callPrefix) != expected {
+			continue
 		}
+		valid := true
+		for _, challenge := range challenges {
+			kind, _ := challenge["ty"].(string)
+			if kind == "" {
+				valid = false
+				break
+			}
+		}
+		rest = skipWSComments(rest)
+		if !valid || !(strings.HasPrefix(rest, ")") || strings.HasPrefix(rest, ",")) {
+			continue
+		}
+		return challenges, token, nil
 	}
-	return nil, "", errors.New("valid challenge init call not found in script")
+	return nil, "", errors.New("valid challenge init call not found for this page")
 }
 
 // decodeArgs JSON-decodes the arguments packed into rest ("[challenges],
@@ -146,9 +154,16 @@ func fetchText(ctx context.Context, c *http.Client, u string) (string, error) {
 	// API calls use: the anti-bot cookie Fastly issues is bound to the
 	// client fingerprint, and a cookie earned as one client is refused
 	// for another.
-	req.Header.Set("User-Agent", firefoxUserAgent())
+	req.Header.Set("User-Agent", signInUserAgent(ctx))
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	if strings.Contains(req.URL.Path, "/_fs-ch-") {
+		req.Header.Set("Accept", "*/*")
+		req.Header.Set("Referer", baseOrigin(u)+"/")
+		req.Header.Set("Sec-Fetch-Dest", "script")
+		req.Header.Set("Sec-Fetch-Mode", "no-cors")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		return "", err
@@ -193,9 +208,13 @@ func postJSON(ctx context.Context, c *http.Client, u, origin, accept string, pay
 	// API calls use: the anti-bot cookie Fastly issues is bound to the
 	// client fingerprint, and a cookie earned as one client is refused
 	// for another.
-	req.Header.Set("User-Agent", firefoxUserAgent())
+	req.Header.Set("User-Agent", signInUserAgent(ctx))
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Origin", origin)
+	req.Header.Set("Referer", origin+"/")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	resp, err := c.Do(req)
 	if err != nil {
 		return nil, nil, err
@@ -231,7 +250,7 @@ type captchaPromptKey struct{}
 // WithCaptchaPrompt lets an interactive sign-in display the original image
 // and wait for the user's answer. Background requests never prompt.
 func WithCaptchaPrompt(ctx context.Context, prompt func(context.Context, string) (string, error)) context.Context {
-	ctx = context.WithValue(ctx, signInClientKey{}, &signInClientState{})
+	ctx = context.WithValue(ctx, signInClientKey{}, &signInClientState{userAgent: firefoxUserAgent()})
 	return context.WithValue(ctx, captchaPromptKey{}, prompt)
 }
 
@@ -341,7 +360,7 @@ func solveOnHost(ctx context.Context, main *http.Client, base string) error {
 			return err
 		}
 		if resp.StatusCode == http.StatusBadRequest {
-			return ErrVerificationRejected
+			return fmt.Errorf("challenge response on %s (round %d): %w", base, round+1, ErrVerificationRejected)
 		}
 		if resp.StatusCode != 200 {
 			return fmt.Errorf("challenge post-back returned HTTP %d", resp.StatusCode)
@@ -390,6 +409,12 @@ func solveFastlyChallenge(ctx context.Context, main *http.Client) error {
 	var lastErr error = errNoChallenge
 	for _, base := range []string{fxaAPIHost, fxaSiteHost} {
 		err := solveOnHost(ctx, main, base)
+		if errors.Is(err, ErrVerificationRejected) && ctx.Err() == nil {
+			// Only the public verification handshake is restarted. Never
+			// replay a password request or a one-time account verification code.
+			ResetConnections()
+			err = solveOnHost(ctx, main, base)
+		}
 		if err == nil {
 			return nil
 		}

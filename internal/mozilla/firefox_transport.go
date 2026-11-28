@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/publicsuffix"
 
 	"zeusvpn/internal/netx"
 )
@@ -24,7 +26,11 @@ type firefoxTransport struct {
 
 func newFirefoxTransport(dial func(context.Context, string, string) (net.Conn, error)) firefoxTransport {
 	h1 := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return dialFirefox(ctx, dial, network, addr, "http/1.1")
+		conn, err := dialFirefox(ctx, dial, network, addr, "http/1.1")
+		if err != nil {
+			return nil, firefoxConnectError{err}
+		}
+		return conn, nil
 	}
 	h2 := func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 		return dialFirefox(ctx, dial, network, addr, "h2")
@@ -51,7 +57,7 @@ func dialFirefox(ctx context.Context, dial func(context.Context, string, string)
 	if err != nil {
 		return nil, err
 	}
-	conn := utls.UClient(raw, &utls.Config{ServerName: host, MinVersion: tls.VersionTLS12}, utls.HelloCustom)
+	conn := utls.UClient(raw, &utls.Config{ServerName: host, MinVersion: tls.VersionTLS12, OmitEmptyPsk: true}, utls.HelloCustom)
 	if err := firefoxHandshake(ctx, conn, protocol); err != nil {
 		raw.Close()
 		return nil, err
@@ -60,7 +66,7 @@ func dialFirefox(ctx context.Context, dial func(context.Context, string, string)
 }
 
 func firefoxHandshake(ctx context.Context, conn *utls.UConn, protocol string) error {
-	spec, err := utls.UTLSIdToSpec(utls.HelloFirefox_Auto)
+	spec, err := netx.FirefoxHello(protocol)
 	if err != nil {
 		return err
 	}
@@ -69,7 +75,7 @@ func firefoxHandshake(ctx context.Context, conn *utls.UConn, protocol string) er
 			alpn.AlpnProtocols = []string{protocol}
 		}
 	}
-	if err := conn.ApplyPreset(&spec); err != nil {
+	if err := conn.ApplyPreset(spec); err != nil {
 		return err
 	}
 	if err := conn.HandshakeContext(ctx); err != nil {
@@ -89,7 +95,7 @@ func (e firefoxConnectError) Unwrap() error { return e.error }
 
 var firefoxSignInDirect = &http.Transport{
 	DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		conn, err := dialFirefox(ctx, netx.DialResolved, network, addr, "http/1.1")
 		if err != nil {
@@ -109,8 +115,9 @@ type firefoxSignInRoute struct {
 
 type signInClientKey struct{}
 type signInClientState struct {
-	once   sync.Once
-	client *http.Client
+	once      sync.Once
+	client    *http.Client
+	userAgent string
 }
 
 func (r *firefoxSignInRoute) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -155,15 +162,109 @@ func firefoxAccountsClient(ctx context.Context) *http.Client {
 	return newFirefoxAccountsClient(ctx)
 }
 
+// signInRouteOption names an allowed path. Once a request receives an HTTP
+// response, its entire challenge and OAuth exchange stay on that path.
+type signInRouteOption struct {
+	name string
+	rt   http.RoundTripper
+}
+type namedSignInTransport struct {
+	name string
+	http.RoundTripper
+}
+
+func newSignInRoutes(options ...signInRouteOption) http.RoundTripper {
+	var result http.RoundTripper
+	for i := len(options) - 1; i >= 0; i-- {
+		if options[i].rt == nil {
+			continue
+		}
+		current := &namedSignInTransport{name: options[i].name, RoundTripper: options[i].rt}
+		if result == nil {
+			result = current
+		} else {
+			result = &firefoxSignInRoute{direct: current, relay: result}
+		}
+	}
+	return result
+}
+
+func selectedSignInTransport(rt http.RoundTripper) http.RoundTripper {
+	if route, ok := rt.(*firefoxSignInRoute); ok {
+		if route.selected.Load() == 2 {
+			return selectedSignInTransport(route.relay)
+		}
+		return selectedSignInTransport(route.direct)
+	}
+	if named, ok := rt.(*namedSignInTransport); ok {
+		return named.RoundTripper
+	}
+	return rt
+}
+
+// SignInRouteName reports only the chosen path, never account or cookie data.
+func SignInRouteName(ctx context.Context) string {
+	state, ok := ctx.Value(signInClientKey{}).(*signInClientState)
+	if !ok || state.client == nil {
+		return "not selected"
+	}
+	rt := state.client.Transport
+	for {
+		route, ok := rt.(*firefoxSignInRoute)
+		if !ok {
+			break
+		}
+		if route.selected.Load() == 2 {
+			rt = route.relay
+		} else {
+			rt = route.direct
+		}
+	}
+	if named, ok := rt.(*namedSignInTransport); ok {
+		return named.name
+	}
+	return "configured route"
+}
+
+func signInUserAgent(ctx context.Context) string {
+	if state, ok := ctx.Value(signInClientKey{}).(*signInClientState); ok && state.userAgent != "" {
+		return state.userAgent
+	}
+	return firefoxUserAgent()
+}
+
 func newFirefoxAccountsClient(ctx context.Context) *http.Client {
 	c := *Client()
-	if relay := firefoxHTTPRelay.Load(); relay != nil {
-		c.Transport = relay
-		if ctx.Value(captchaPromptKey{}) != nil {
-			c.Transport = &firefoxSignInRoute{direct: firefoxSignInDirect, relay: relay}
+	httpRelay := firefoxHTTPRelay.Load()
+	required := relayTransport.Load()
+	interactive := ctx.Value(captchaPromptKey{}) != nil
+	_, defaultRoute := c.Transport.(viaTunnel)
+	if interactive && (httpRelay != nil || (required == nil && defaultRoute)) {
+		// A running VPN is the working route the user already established.
+		// Its TLS remains Firefox's, and its sockets use the existing tunnel.
+		var tunnel http.RoundTripper
+		if active := tunnelTransport.Load(); active != nil {
+			tunnel = active.firefox.h1
 		}
-	} else if relay := relayTransport.Load(); relay != nil {
-		c.Transport = relay.firefox.h1
+		var workerTLS, workerFetch http.RoundTripper
+		if required != nil {
+			workerTLS = required.firefox.h1
+		}
+		if httpRelay != nil {
+			workerFetch = httpRelay
+		}
+		c.Transport = newSignInRoutes(
+			signInRouteOption{"active VPN", tunnel},
+			signInRouteOption{"direct", firefoxSignInDirect},
+			signInRouteOption{"own Worker TLS", workerTLS},
+			signInRouteOption{"own Worker HTTP", workerFetch},
+		)
+		c.Jar, _ = cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	} else if httpRelay != nil {
+		c.Transport = httpRelay
+	} else if required != nil {
+		// An explicitly configured custom relay remains mandatory.
+		c.Transport = required.firefox.h1
 	} else if route, ok := c.Transport.(viaTunnel); ok {
 		route.direct = retryOnBlock{directFirefox.h1}
 		c.Transport = route
@@ -173,12 +274,14 @@ func newFirefoxAccountsClient(ctx context.Context) *http.Client {
 
 func firefoxAccountsHTTP2(c *http.Client) *http.Client {
 	h2 := *c
-	if relay := relayTransport.Load(); relay != nil {
-		if c.Transport != relay.firefox.h1 {
-			return nil
-		}
+	selected := selectedSignInTransport(c.Transport)
+	if active := tunnelTransport.Load(); active != nil && selected == active.firefox.h1 {
+		h2.Transport = active.firefox.h2
+	} else if relay := relayTransport.Load(); relay != nil && selected == relay.firefox.h1 {
 		h2.Transport = relay.firefox.h2
-	} else if _, ok := c.Transport.(viaTunnel); ok {
+	} else if selected == firefoxSignInDirect {
+		h2.Transport = directFirefox.h2
+	} else if _, ok := selected.(viaTunnel); ok && relayTransport.Load() == nil {
 		h2.Transport = directFirefox.h2
 	} else {
 		return nil

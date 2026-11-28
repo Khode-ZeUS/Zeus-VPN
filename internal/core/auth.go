@@ -217,7 +217,7 @@ func (a *Auth) AccessToken(email string, force bool) (string, error) {
 	t, err := mozilla.RefreshToken(refresh)
 	if err != nil {
 		var fe *mozilla.FxaError
-		if errors.As(err, &fe) && fe.Status >= 400 && fe.Status < 500 {
+		if errors.As(err, &fe) && fe.InvalidSession() {
 			a.markNeedsLogin(email)
 			return "", ErrSessionExpired
 		}
@@ -402,6 +402,13 @@ func (a *Auth) Login(ctx context.Context, email, password string) (*LoginStep, e
 
 func (a *Auth) login(ctx context.Context, email, password, unblock string) (*LoginStep, error) {
 	resp, err := mozilla.LoginContext(ctx, email, password, unblock)
+	if resp != nil && resp.Email != "" {
+		email = resp.Email
+	}
+	var canonical *mozilla.FxaError
+	if errors.As(err, &canonical) && canonical.Email != "" && strings.EqualFold(email, canonical.Email) {
+		email = canonical.Email
+	}
 	if err != nil {
 		var fe *mozilla.FxaError
 		if errors.As(err, &fe) && fe.Errno == mozilla.ErrnoRequestBlocked {

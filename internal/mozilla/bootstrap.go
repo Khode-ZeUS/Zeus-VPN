@@ -208,7 +208,7 @@ func (b *Bootstrap) ServerList() (list []Country, reports []BootstrapReport, err
 	}
 	order := make([]namedPath, 0, len(b.paths))
 	for _, p := range b.paths {
-		if p.name == b.mem.LastGood {
+		if p.name == b.mem.LastGood && p.name != "cache" && p.name != "builtin" {
 			order = append([]namedPath{p}, order...)
 		} else if b.mem.BadUntil[p.name].After(time.Now()) {
 			continue // failed here recently
@@ -257,7 +257,9 @@ func (b *Bootstrap) remember(sig, path string, err error) {
 		b.mem = bootstrapMemory{Network: sig}
 	}
 	if err == nil {
-		b.mem.LastGood = path
+		if path != "cache" && path != "builtin" {
+			b.mem.LastGood = path
+		}
 		delete(b.mem.BadUntil, path)
 	} else if path != "cache" && path != "builtin" && b.mem.LastGood != path {
 		// A failed live path sits out its cooldown; cache and builtin are

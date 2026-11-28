@@ -51,8 +51,12 @@ func (e Endpoint) Addr() string { return fmt.Sprintf("%s:%d", e.Host, e.Port) }
 
 // connectTarget returns the HTTP CONNECT endpoint of a server, if it has one.
 func (s Server) connectTarget() (string, int, bool) {
+	port := s.Port
+	if port == 0 {
+		port = 443
+	}
 	if len(s.Protocols) == 0 {
-		return s.Hostname, s.Port, true
+		return s.Hostname, port, s.Hostname != ""
 	}
 	for _, p := range s.Protocols {
 		if p.Name == "connect" {
@@ -62,6 +66,9 @@ func (s Server) connectTarget() (string, int, bool) {
 			}
 			if port == 0 {
 				port = s.Port
+				if port == 0 {
+					port = 443
+				}
 			}
 			return host, port, true
 		}

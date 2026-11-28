@@ -7,6 +7,7 @@ package appapi
 import (
 	"context"
 	"errors"
+	"net"
 	"reflect"
 	"slices"
 	"sort"
@@ -77,9 +78,11 @@ type App struct {
 	extState *core.State
 	extUp    int64
 	extDown  int64
+	extProxy string
 
 	loginMu       sync.Mutex
 	loginCancel   context.CancelFunc
+	loginContext  context.Context
 	captchaID     uint64
 	captchaAnswer chan string
 }
@@ -131,7 +134,7 @@ type CountryDTO struct {
 
 // Version is the app version shown in the UI (keep in sync with wails.json
 // and the mobile projects).
-const Version = "1.2.0.0"
+const Version = "1.2.0.1"
 
 // Startup creates the engine; emit delivers events ("state", "stats",
 // "log", "notice") to the UI.
@@ -195,11 +198,25 @@ func Engine(a *App) *core.Engine { return a.eng }
 // SetExternalState reports the state of a connection running in another
 // process (nil when it stopped), with its traffic counters.
 func SetExternalState(a *App, st *core.State, up, down int64) {
+	var proxyAddr string
+	var dial func(context.Context, string) (net.Conn, error)
+	var routeErr error
+	if a.plat.External != nil {
+		proxyAddr, dial, routeErr = externalTunnelRoute(st, a.eng.Settings().ProxyPort)
+	}
 	a.extMu.Lock()
 	prev := a.extState
 	changed := !reflect.DeepEqual(prev, st)
+	routeChanged := a.plat.External != nil && a.extProxy != proxyAddr
 	a.extState, a.extUp, a.extDown = st, up, down
+	a.extProxy = proxyAddr
 	a.extMu.Unlock()
+	if routeChanged {
+		mozilla.SetTunnel(dial)
+	}
+	if routeErr != nil {
+		a.eng.Log("warning", routeErr.Error())
+	}
 	if !changed {
 		return
 	}
@@ -414,7 +431,7 @@ func (a *App) WebLoginFinished(email string, err error) {
 func (a *App) Login(email, password string) (*core.LoginStep, error) {
 	return a.runLogin(func(ctx context.Context) (*core.LoginStep, error) {
 		return a.eng.Auth.Login(ctx, email, password)
-	})
+	}, true)
 }
 
 func (a *App) VerifyCode(code string) (*core.LoginStep, error) {
@@ -437,13 +454,16 @@ func (a *App) SubmitUnblock(code string) (*core.LoginStep, error) {
 	})
 }
 
-func (a *App) runLogin(run func(context.Context) (*core.LoginStep, error)) (*core.LoginStep, error) {
+func (a *App) runLogin(run func(context.Context) (*core.LoginStep, error), fresh ...bool) (*core.LoginStep, error) {
 	a.loginMu.Lock()
 	if a.loginCancel != nil {
 		a.loginMu.Unlock()
 		return nil, errors.New("sign-in is already in progress")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	if a.loginContext == nil || (len(fresh) > 0 && fresh[0]) {
+		a.loginContext = mozilla.WithCaptchaPrompt(context.Background(), a.promptCaptcha)
+	}
+	ctx, cancel := context.WithTimeout(a.loginContext, 4*time.Minute)
 	a.loginCancel = cancel
 	a.loginMu.Unlock()
 	defer func() {
@@ -452,11 +472,18 @@ func (a *App) runLogin(run func(context.Context) (*core.LoginStep, error)) (*cor
 		a.loginCancel = nil
 		a.loginMu.Unlock()
 	}()
-	ctx = mozilla.WithCaptchaPrompt(ctx, a.promptCaptcha)
 	step, err := run(ctx)
+	if err != nil {
+		a.eng.Log("warning", "Firefox sign-in route: "+mozilla.SignInRouteName(ctx))
+	}
+	if step != nil && step.Step == "done" {
+		a.loginMu.Lock()
+		a.loginContext = nil
+		a.loginMu.Unlock()
+	}
 	a.emitState()
 	if errors.Is(err, mozilla.ErrVerificationRejected) {
-		a.eng.Log("warning", "Mozilla rejected the sign-in verification (HTTP 400)")
+		a.eng.Log("warning", "Mozilla rejected the sign-in verification (HTTP 400): "+err.Error())
 		return nil, errors.New("Mozilla's anti-bot check rejected this verification (HTTP 400). If the Firefox sign-in page is available, open it to complete verification. Otherwise, try signing in again.")
 	}
 	return step, err
@@ -509,6 +536,7 @@ func (a *App) SubmitCaptcha(id uint64, answer string) error {
 
 func (a *App) CancelLogin() {
 	a.loginMu.Lock()
+	a.loginContext = nil
 	if a.loginCancel != nil {
 		a.loginCancel()
 	}

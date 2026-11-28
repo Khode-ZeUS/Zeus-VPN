@@ -10,7 +10,7 @@ options:
 settings:
   base:
     MARKETING_VERSION: "1.2.0"
-    CURRENT_PROJECT_VERSION: "12001"
+    CURRENT_PROJECT_VERSION: "12003"
     SWIFT_VERSION: "5.0"
     ENABLE_BITCODE: NO
     # Set your Apple Developer team here (or pass DEVELOPMENT_TEAM=... to

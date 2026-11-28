@@ -145,3 +145,73 @@ func TestPasswordLoginRequestsEmailCodeAndExchangesVerifiedSession(t *testing.T)
 		t.Fatalf("expected VPN tokens: %v", err)
 	}
 }
+
+// A stale public verification challenge can be rejected before Fastly asks
+// for the image. Refresh only that challenge and keep the same transport.
+func TestRejectedChallengeRestartsBeforeShowingCaptcha(t *testing.T) {
+	client := Client()
+	oldTransport, oldJar := client.Transport, client.Jar
+	defer func() { client.Transport, client.Jar = oldTransport, oldJar }()
+	client.Jar, _ = cookiejar.New(nil)
+	pages, postbacks, logins, prompts := 0, 0, 0, 0
+	const prefix = "/_fs-ch-Restart"
+	client.Transport = loginRoundTripper(func(req *http.Request) (*http.Response, error) {
+		status, body := 200, ""
+		headers := make(http.Header)
+		switch req.URL.Path {
+		case "/v1/account/login":
+			logins++
+			if _, err := req.Cookie("clearance-fixture"); err != nil {
+				status = 406
+			} else {
+				body = "{\"sessionToken\":\"" + strings.Repeat("ab", 32) + "\",\"verified\":true}"
+			}
+		case "/":
+			if req.URL.Hostname() == "api.accounts.firefox.com" {
+				break
+			}
+			if _, err := req.Cookie("clearance-fixture"); err == nil {
+				break
+			}
+			pages++
+			body = "Client Challenge " + prefix
+		case prefix + "/script.js":
+			if pages == 1 {
+				body = "init([{\"ty\":\"pat\",\"data\":{}}], \"stale\", \"" + prefix + "\");"
+			} else {
+				body = "init([{\"ty\":\"captcha\",\"data\":{\"image_b64\":\"data:image/png;base64,AAAA\"}}], \"fresh\", \"" + prefix + "\");"
+			}
+		case prefix + "/pat":
+			status = 401
+		case prefix + "/fst-post-back":
+			postbacks++
+			var payload struct {
+				Token string
+				Data  []map[string]any
+			}
+			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			if postbacks == 1 {
+				if payload.Token != "stale" {
+					t.Fatal("unexpected initial token")
+				}
+				status = 400
+			} else {
+				if payload.Token != "fresh" || len(payload.Data) != 1 || payload.Data[0]["answer"] != "abcd" {
+					t.Fatal("fresh CAPTCHA answer did not use the fresh challenge token")
+				}
+				headers.Set("Set-Cookie", "clearance-fixture=yes; Domain=firefox.com; Path=/; Secure")
+				body = "{\"status\":\"success\"}"
+			}
+		default:
+			t.Fatalf("unexpected request %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	ctx := WithCaptchaPrompt(context.Background(), func(context.Context, string) (string, error) { prompts++; return "abcd", nil })
+	response, err := LoginContext(ctx, "fixture@example.invalid", "test-password", "")
+	if err != nil || !response.Verified || prompts != 1 || postbacks != 2 || logins != 2 || pages != 2 {
+		t.Fatalf("challenge recovery failed: err=%v prompts=%d postbacks=%d logins=%d pages=%d", err, prompts, postbacks, logins, pages)
+	}
+}

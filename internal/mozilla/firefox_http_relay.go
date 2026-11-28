@@ -26,6 +26,15 @@ func SetFirefoxHTTPRelay(endpoint url.URL, transport *http.Transport) {
 }
 
 func (r *firefoxRelayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// The existing Worker's WebSocket route supports Mozilla account subdomains.
+	// Use it for this exact endpoint; no Worker deployment or other relay is needed.
+	if req.URL.Scheme == "https" && req.URL.User == nil && req.URL.Port() == "" &&
+		req.URL.Hostname() == "oauth.accounts.firefox.com" && req.URL.Path == "/v1/token" {
+		if relay := relayTransport.Load(); relay != nil {
+			return relay.firefox.h1.RoundTrip(req)
+		}
+		return nil, errors.New("the configured Worker is unavailable for Mozilla OAuth")
+	}
 	if req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Port() != "" ||
 		(req.URL.Hostname() != "accounts.firefox.com" && req.URL.Hostname() != "api.accounts.firefox.com") {
 		return nil, errors.New("Firefox sign-in relay refused an unexpected destination")
